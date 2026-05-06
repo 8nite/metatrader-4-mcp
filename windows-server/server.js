@@ -12,9 +12,18 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = process.env.PORT || 8080;
 
-// MT4 data directory - configure this path for your MT4 installation
+// MT4 data directory - auto-detected from APPDATA, override with MT4_DATA_PATH env var
 const MT4_DATA_PATH =
-  "C:\\Users\\herbe\\AppData\\Roaming\\MetaQuotes\\Terminal"; //process.env.MT4_DATA_PATH || path.join(process.env.APPDATA, 'MetaQuotes', 'Terminal');
+  process.env.MT4_DATA_PATH ||
+  (process.env.APPDATA
+    ? path.join(process.env.APPDATA, "MetaQuotes", "Terminal")
+    : path.join(
+        process.env.HOME || process.env.USERPROFILE || "",
+        "AppData",
+        "Roaming",
+        "MetaQuotes",
+        "Terminal"
+      ));
 
 // MT4 installation path for MetaEditor
 const MT4_INSTALL_PATH =
