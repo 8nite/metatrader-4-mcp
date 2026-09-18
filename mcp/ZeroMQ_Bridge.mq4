@@ -1213,13 +1213,22 @@ string HandlePlaceOrder(string cmd)
       // the agent asked for. They differ only by flooring to the step (or a
       // maxLot clamp) now that a below-minimum request is refused above. The
       // agent adopts `lots` into its shadow meta and alerts when they differ.
+      // Post-fill bid/ask (item d): the pre-order quote the agent re-reads just
+      // before OrderSend is NOT the market at the moment this fill happened --
+      // spread_at_fill duplicated spread_at_signal 143/143 times since
+      // 2026-08-28 because it was that same stale re-read. RefreshRates() here,
+      // AFTER OrderSend, gives the agent a real fill-time spread instead.
+      RefreshRates();
+      double fillBid = MarketInfo(symbol, MODE_BID);
+      double fillAsk = MarketInfo(symbol, MODE_ASK);
       Print("ZMQ_Bridge: order placed ticket=", ticket, " ", operation, " ", symbol,
             " lots=", DoubleToString(lots, LotDigits(lotStep)));
       return StringFormat(
          "{\"success\":true,\"ticket\":%d,\"symbol\":\"%s\",\"operation\":\"%s\","
-         "\"lots\":%s,\"requested_lots\":%s,\"price\":%.5f,\"open_price\":%.5f}",
+         "\"lots\":%s,\"requested_lots\":%s,\"price\":%.5f,\"open_price\":%.5f,"
+         "\"bid\":%.5f,\"ask\":%.5f}",
          ticket, symbol, operation, DoubleToString(lots, LotDigits(lotStep)),
-         DoubleToString(reqLots, 3), price, fillPrice);
+         DoubleToString(reqLots, 3), price, fillPrice, fillBid, fillAsk);
    }
 
    int err = GetLastError();
