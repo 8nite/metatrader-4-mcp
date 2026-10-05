@@ -129,20 +129,28 @@ bool g_pushDropping = false;   // latch so an episode logs once at each edge
 // UNCHANGED: while the timer runs, OnTick reads one clock and returns.
 //
 // LIMIT. If the EA thread is BLOCKED inside a call, OnTick queues behind it and
-// cannot help. The first-pass lines tell the two cases apart next time:
-// "first timer pass" never printed = the timer never fired (covered here);
-// printed but no "first push done" = the thread is stuck inside a pass (not).
+// cannot help. The log tells the cases apart next time:
+//   "OnTimer SILENT ... (it has not fired once since init)" = the timer never
+//      fired while the thread was alive -- the case covered here;
+//   no "first timer pass" AND no SILENT line = the thread itself is stuck, or
+//      the chart's symbol has not ticked (no OnTick either);
+//   "first timer pass" but no "first push done" = stuck inside the first pass.
 // (A REP-only bridge, EnablePush=false, never pushes, so it never prints that.)
 #define TIMER_PERIOD_MS   100     // OnTimer cadence; keeps REP latency low
 #define TIMER_STALL_MS    1000    // 10 missed periods before OnTick takes over
-#define TIMER_REARM_AFTER_MS 10000 // silent this long = broken, not slow: try a re-arm
-#define TIMER_REARM_MS    60000   // then one re-arm attempt per minute while stalled
+#define TIMER_REARM_AFTER_MS 10000 // silent this long before a re-arm is tried
+#define TIMER_REARM_MS    60000   // then one re-arm per minute; also the stall-log rate limit
 uint g_initMs        = 0;         // GetTickCount() at OnInit
 uint g_lastTimerMs   = 0;         // GetTickCount() at the end of the last timer pass (OnInit's time until one runs)
 bool g_timerFired    = false;     // a timer pass has run since OnInit
 bool g_timerStalled  = false;     // latch: OnTick is serving the bridge
 long g_tickServices  = 0;         // OnTick passes served during the current stall
-uint g_lastRearmMs   = 0;         // GetTickCount() at the last re-arm attempt
+uint g_lastRearmMs   = 0;         // GetTickCount() at the last re-arm attempt (0 = none this stall)
+int  g_lastRearmOk   = -1;        // last re-arm result this stall: -1 none, 0 failed, 1 accepted
+int  g_lastRearmErr  = 0;         // GetLastError() of that attempt
+bool g_stallLogged   = false;     // this stall has printed its SILENT line
+uint g_lastStallLogMs = 0;        // GetTickCount() at the last SILENT line (0 = never)
+long g_quietStalls   = 0;         // short stalls not logged since the last SILENT line
 bool g_firstPushDone = false;     // the first PushAllData() since OnInit has returned
 
 // ---------------------------------------------------------------------------
@@ -289,6 +297,11 @@ int OnInit()
    g_timerStalled  = false;
    g_tickServices  = 0;
    g_lastRearmMs   = 0;
+   g_lastRearmOk   = -1;
+   g_lastRearmErr  = 0;
+   g_stallLogged   = false;
+   g_lastStallLogMs = 0;
+   g_quietStalls   = 0;
    g_firstPushDone = false;
    // The return was ignored until 2026-10-05. A failure is logged, not fatal:
    // refusing to start would leave NOTHING serving the agent, while OnTick
@@ -326,8 +339,15 @@ void OnTimer()
 {
    uint start = GetTickCount();
    if (g_timerStalled)
-      Print("ZMQ_Bridge: OnTimer RESUMED after ", start - g_lastTimerMs, "ms silent (",
-            g_tickServices, " OnTick passes served REP/PUSH meanwhile)");
+   {
+      // RESUMED pairs with a printed SILENT line; a stall that was not logged
+      // (rate limit) is only counted, and reported on the next SILENT line.
+      if (g_stallLogged)
+         Print("ZMQ_Bridge: OnTimer RESUMED after ", start - g_lastTimerMs, "ms silent (",
+               g_tickServices, " OnTick passes served REP/PUSH meanwhile)");
+      else
+         g_quietStalls++;
+   }
    if (!g_timerFired)
       Print("ZMQ_Bridge: first timer pass ", start - g_initMs, "ms after init");
    g_timerFired   = true;
@@ -359,29 +379,49 @@ void OnTick()
       g_timerStalled = true;
       g_tickServices = 0;
       g_lastRearmMs  = 0;
-      Print("ZMQ_Bridge: OnTimer SILENT for ", silent, "ms",
-            (g_timerFired ? "" : " (it has not fired once since init)"),
-            " -- serving REP/PUSH from OnTick until it resumes");
+      g_lastRearmOk  = -1;
+      g_lastRearmErr = 0;
+      g_stallLogged  = false;
    }
 
-   // Re-arm only once the timer is unambiguously broken (a merely slow timer is
-   // left alone), then at most once a minute. The forum reports a re-arm from
-   // OnTick fails, so this is a diagnostic as much as a remedy: the first
-   // attempt of a stall is logged, and the RESUMED line says if any worked.
-   // If the kill succeeds and the set fails, nothing that was firing is lost.
+   // SILENT at most once a minute -- a timer that keeps slipping just past
+   // TIMER_STALL_MS would otherwise print a SILENT/RESUMED pair per slip -- but
+   // always once the stall is long enough to be a real fault.
+   if (!g_stallLogged &&
+       (g_lastStallLogMs == 0 || now - g_lastStallLogMs >= (uint)TIMER_REARM_MS ||
+        silent >= (uint)TIMER_REARM_AFTER_MS))
+   {
+      g_stallLogged    = true;
+      g_lastStallLogMs = (now == 0) ? 1 : now;
+      Print("ZMQ_Bridge: OnTimer SILENT for ", silent, "ms",
+            (g_timerFired ? "" : " (it has not fired once since init)"),
+            (g_quietStalls > 0 ? " (+" + IntegerToString(g_quietStalls) +
+                                 " shorter stalls not logged)" : ""),
+            " -- serving REP/PUSH from OnTick until it resumes");
+      g_quietStalls = 0;
+   }
+
+   // Re-arm only once the timer has been silent TIMER_REARM_AFTER_MS, then at
+   // most once a minute. NO EventKillTimer first: a timer can be silent this
+   // long and still be ALIVE (boot-time history sync, a stalled terminal, a
+   // laptop resuming), and killing it when the set then fails -- the forum
+   // reports a set from OnTick fails -- would leave the bridge exactly as deaf
+   // as the incident, caused by the watchdog. A bare set replaces the timer or
+   // fails harmlessly. Logged on the first attempt of a stall and whenever the
+   // result changes; the RESUMED line says whether the timer came back.
    if (silent >= (uint)TIMER_REARM_AFTER_MS &&
        (g_lastRearmMs == 0 || now - g_lastRearmMs >= (uint)TIMER_REARM_MS))
    {
-      bool first = (g_lastRearmMs == 0);
       g_lastRearmMs = (now == 0) ? 1 : now;
-      EventKillTimer();
       ResetLastError();
-      bool rearmed = EventSetMillisecondTimer(TIMER_PERIOD_MS);
-      int  err     = GetLastError();
-      if (first)
-         Print("ZMQ_Bridge: timer re-arm from OnTick ", (rearmed ? "accepted" : "FAILED"),
+      int ok  = EventSetMillisecondTimer(TIMER_PERIOD_MS) ? 1 : 0;
+      int err = GetLastError();
+      if (ok != g_lastRearmOk || err != g_lastRearmErr)
+         Print("ZMQ_Bridge: timer re-arm from OnTick ", (ok == 1 ? "accepted" : "FAILED"),
                " (err ", err, ") -- retried every ", TIMER_REARM_MS / 1000,
-               "s while the stall lasts");
+               "s while the stall lasts; logged again only if the result changes");
+      g_lastRearmOk  = ok;
+      g_lastRearmErr = err;
    }
 
    g_tickServices++;
