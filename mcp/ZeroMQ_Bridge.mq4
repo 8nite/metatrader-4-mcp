@@ -827,6 +827,34 @@ string BuildSymbolJson(string sym)
    }
    double atr14_m15 = iATR(sym, PERIOD_M15, 14, 1);
 
+   // D1 arrays -- 61 CLOSED daily bars, most recent first (bar 0 = the forming
+   // day, skipped; bars 1-61 published). Added 2026-10-04 for roadmap item D5,
+   // day and regime context on the agent's entry-features snapshot: the prior
+   // day's high/low/close, the 20-day average daily range and the 5-day/60-day
+   // range ratio (60 ranges need 60 closed days; the 61st is headroom for a true
+   // range that reads the previous close). READ-ONLY OBSERVABILITY: no detector
+   // reads these keys and no trading decision may depend on them.
+   // THE BROKER DAY ENDS AT 17:00 NEW YORK. The server clock is NY + 7 h, so a
+   // D1 bar runs 17:00 -> 17:00 New York and BarTimes_D1 reads 00:00 BROKER
+   // time -- neither the UTC nor the London midnight.
+   // MISSING HISTORY: with no D1 history loaded, iHigh/iLow/iClose return 0 and
+   // iTime returns 0, which TimeToString renders as "1970.01.01 00:00". Both are
+   // published as-is -- no retry, no Sleep, nothing that could hold up OnTimer
+   // and the order socket behind it -- so the agent must read a 0 price and the
+   // 1970 epoch as MISSING, never as a level. MT4 requests the history on that
+   // first call, so a later push normally carries real bars.
+   // PAYLOAD: ~61 x 4 values x ~10 chars = ~2.5 KB per symbol per push, against
+   // the M1 block's ~14 KB.
+   string d1H = "", d1L = "", d1C = "", d1T = "";
+   for (int bd = 1; bd <= 61; bd++)
+   {
+      if (bd > 1) { d1H += ","; d1L += ","; d1C += ","; d1T += ","; }
+      d1H += DoubleToString(iHigh( sym, PERIOD_D1, bd), digits);
+      d1L += DoubleToString(iLow(  sym, PERIOD_D1, bd), digits);
+      d1C += DoubleToString(iClose(sym, PERIOD_D1, bd), digits);
+      d1T += TimeToString(iTime(sym, PERIOD_D1, bd), TIME_DATE|TIME_MINUTES);
+   }
+
    // M5 arrays — 150 closed bars (bar 0 = forming, skipped; bars 1-150 published).
    // Bumped 40->150 on 2026-06-28 for TILSON_CROSS_M5: the agent computes a Tilson
    // T3(21) in Python from these closes, and T3 is a 6-cascade EMA that needs ~80
@@ -925,6 +953,10 @@ string BuildSymbolJson(string sym)
    j += JStr("BarLows_M15",       m15L)                                            + ",";
    j += JStr("BarTimes_M15",      m15T)                                            + ",";
    j += JStr("ATR14_M15",         DoubleToString(atr14_m15, digits))               + ",";
+   j += JStr("BarHighs_D1",       d1H)                                             + ",";
+   j += JStr("BarLows_D1",        d1L)                                             + ",";
+   j += JStr("BarCloses_D1",      d1C)                                             + ",";
+   j += JStr("BarTimes_D1",       d1T)                                             + ",";
    j += JStr("BarOpens_M5",      m5O)                                              + ",";
    j += JStr("BarCloses_M5",     m5C)                                              + ",";
    j += JStr("BarHighs_M5",      m5H)                                              + ",";
