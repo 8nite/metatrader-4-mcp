@@ -108,6 +108,44 @@ long g_pushDropped  = 0;       // messages dropped because the send would have b
 bool g_pushDropping = false;   // latch so an episode logs once at each edge
 
 // ---------------------------------------------------------------------------
+// TIMER WATCHDOG (2026-10-05)
+// ---------------------------------------------------------------------------
+// THE FAILURE IT COVERS. On 2026-10-05 two bridge starts came up DEAF: the
+// primary terminal at its 07:01 boot and the spread-bet terminal after an
+// 08:12 recompile. Both printed a clean "initialized", both held their ports
+// (the agent's REQ connected and was accepted), and neither answered a ping or
+// pushed a snapshot -- OnTimer, the only thing that serves REP and PUSH, never
+// ran. Nothing was logged and the terminal's CPU was normal, so nothing on the
+// MT4 side showed it; the agents waited 41 and 6 minutes until a human
+// restarted the terminal. The MQL forum reports the same (thread 460780):
+// OnTimer stops with no error, re-arming it from OnTick fails, and driving the
+// work from OnTick keeps the EA alive.
+//
+// WHAT IT DOES. OnTimer stamps g_lastTimerMs at the end of every pass. OnTick,
+// which MT4 delivers on each tick of the CHART's symbol whether or not the
+// timer fires, reads that stamp; once the timer has been silent for
+// TIMER_STALL_MS it runs the same ServiceBridge() pass itself, so REP and PUSH
+// keep working at tick cadence until the timer returns. THE HEALTHY PATH IS
+// UNCHANGED: while the timer runs, OnTick reads one clock and returns.
+//
+// LIMIT. If the EA thread is BLOCKED inside a call, OnTick queues behind it and
+// cannot help. The first-pass lines tell the two cases apart next time:
+// "first timer pass" never printed = the timer never fired (covered here);
+// printed but no "first push done" = the thread is stuck inside a pass (not).
+// (A REP-only bridge, EnablePush=false, never pushes, so it never prints that.)
+#define TIMER_PERIOD_MS   100     // OnTimer cadence; keeps REP latency low
+#define TIMER_STALL_MS    1000    // 10 missed periods before OnTick takes over
+#define TIMER_REARM_AFTER_MS 10000 // silent this long = broken, not slow: try a re-arm
+#define TIMER_REARM_MS    60000   // then one re-arm attempt per minute while stalled
+uint g_initMs        = 0;         // GetTickCount() at OnInit
+uint g_lastTimerMs   = 0;         // GetTickCount() at the end of the last timer pass (OnInit's time until one runs)
+bool g_timerFired    = false;     // a timer pass has run since OnInit
+bool g_timerStalled  = false;     // latch: OnTick is serving the bridge
+long g_tickServices  = 0;         // OnTick passes served during the current stall
+uint g_lastRearmMs   = 0;         // GetTickCount() at the last re-arm attempt
+bool g_firstPushDone = false;     // the first PushAllData() since OnInit has returned
+
+// ---------------------------------------------------------------------------
 // Per-ticket excursion tracking (2026-09-02)
 //
 // The Python agent's mfe_r/mae_r are a 5s poll of its ZMQ quote cache, so they
@@ -241,7 +279,24 @@ int OnInit()
             "are never gated)");
    else
       Print("ZMQ_Bridge: dead-man heartbeat DISABLED (HeartbeatTimeoutSec=0)");
-   EventSetMillisecondTimer(100);   // 100ms timer keeps REP latency low
+
+   // Watchdog state is reset HERE, not only at its declaration: a timeframe or
+   // inputs change runs OnDeinit/OnInit WITHOUT reloading the program, so the
+   // globals would otherwise carry the previous instance's clock.
+   g_initMs        = GetTickCount();
+   g_lastTimerMs   = g_initMs;
+   g_timerFired    = false;
+   g_timerStalled  = false;
+   g_tickServices  = 0;
+   g_lastRearmMs   = 0;
+   g_firstPushDone = false;
+   // The return was ignored until 2026-10-05. A failure is logged, not fatal:
+   // refusing to start would leave NOTHING serving the agent, while OnTick
+   // can still serve it (see TIMER WATCHDOG).
+   ResetLastError();
+   if (!EventSetMillisecondTimer(TIMER_PERIOD_MS))
+      Print("ZMQ_Bridge: EventSetMillisecondTimer(", TIMER_PERIOD_MS, ") FAILED (err ",
+            GetLastError(), ") -- OnTick will serve REP/PUSH until a timer pass runs");
 
    // Do NOT call PushAllData() here. Calling it in OnInit blocks the MT4 main
    // thread while loading indicator history for every symbol in SymbolList
@@ -269,6 +324,74 @@ void OnDeinit(const int reason)
 
 void OnTimer()
 {
+   uint start = GetTickCount();
+   if (g_timerStalled)
+      Print("ZMQ_Bridge: OnTimer RESUMED after ", start - g_lastTimerMs, "ms silent (",
+            g_tickServices, " OnTick passes served REP/PUSH meanwhile)");
+   if (!g_timerFired)
+      Print("ZMQ_Bridge: first timer pass ", start - g_initMs, "ms after init");
+   g_timerFired   = true;
+   g_timerStalled = false;
+   g_tickServices = 0;
+
+   ServiceBridge();
+
+   // Stamped at the END of the pass, so a slow pass (the first push can load
+   // history for every symbol) never reads as a silent timer.
+   g_lastTimerMs = GetTickCount();
+}
+
+// ---------------------------------------------------------------------------
+// Tick — the timer watchdog (see TIMER WATCHDOG). While the timer runs this is
+// one clock read and a return; it serves the bridge only once the timer has
+// been silent for TIMER_STALL_MS. Ticks arrive only for the CHART's symbol, so
+// in this mode REP latency is the time to that symbol's next tick.
+// ---------------------------------------------------------------------------
+
+void OnTick()
+{
+   uint now    = GetTickCount();
+   uint silent = now - g_lastTimerMs;
+   if (silent < (uint)TIMER_STALL_MS) return;   // the timer is serving the bridge
+
+   if (!g_timerStalled)
+   {
+      g_timerStalled = true;
+      g_tickServices = 0;
+      g_lastRearmMs  = 0;
+      Print("ZMQ_Bridge: OnTimer SILENT for ", silent, "ms",
+            (g_timerFired ? "" : " (it has not fired once since init)"),
+            " -- serving REP/PUSH from OnTick until it resumes");
+   }
+
+   // Re-arm only once the timer is unambiguously broken (a merely slow timer is
+   // left alone), then at most once a minute. The forum reports a re-arm from
+   // OnTick fails, so this is a diagnostic as much as a remedy: the first
+   // attempt of a stall is logged, and the RESUMED line says if any worked.
+   // If the kill succeeds and the set fails, nothing that was firing is lost.
+   if (silent >= (uint)TIMER_REARM_AFTER_MS &&
+       (g_lastRearmMs == 0 || now - g_lastRearmMs >= (uint)TIMER_REARM_MS))
+   {
+      bool first = (g_lastRearmMs == 0);
+      g_lastRearmMs = (now == 0) ? 1 : now;
+      EventKillTimer();
+      ResetLastError();
+      bool rearmed = EventSetMillisecondTimer(TIMER_PERIOD_MS);
+      int  err     = GetLastError();
+      if (first)
+         Print("ZMQ_Bridge: timer re-arm from OnTick ", (rearmed ? "accepted" : "FAILED"),
+               " (err ", err, ") -- retried every ", TIMER_REARM_MS / 1000,
+               "s while the stall lasts");
+   }
+
+   g_tickServices++;
+   ServiceBridge();
+}
+
+// ONE pass of the bridge's work, shared by OnTimer and the OnTick watchdog so
+// the two can never diverge. Its order is the money path's order; see below.
+void ServiceBridge()
+{
    // A REP socket wedged by a failed send (see g_repBroken) is rebuilt here,
    // rate-limited, BEFORE the drain so a successful rebind serves this pass.
    if (g_repBroken) RecreateRepSocket();
@@ -284,14 +407,20 @@ void OnTimer()
    // Data push, every UpdateIntervalSec. EnablePush=false => REP-only bridge.
    if (EnablePush && TimeCurrent() - g_lastPush >= UpdateIntervalSec)
    {
+      uint pushStart = GetTickCount();
       PushAllData();
       g_lastPush = TimeCurrent();
+      if (!g_firstPushDone)
+      {
+         g_firstPushDone = true;
+         Print("ZMQ_Bridge: first push done in ", GetTickCount() - pushStart, "ms");
+      }
    }
 
    // Excursion tracking runs LAST, AFTER the REP drain — never before it.
    // MT4 is single-threaded and OnTimer already pushes data before draining the
    // order socket; anything inserted ahead of the drain lengthens the MONEY PATH
-   // (order send->ack is 165ms median and this timer is the only thing servicing
+   // (order send->ack is 165ms median and this pass is the only thing servicing
    // REP). Placing it here makes that structural instead of a claim. DO NOT MOVE
    // THIS CALL UP — the harm would be silent, showing up only as slower fills.
    UpdateExcursionTracking();
