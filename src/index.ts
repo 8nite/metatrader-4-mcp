@@ -11,6 +11,71 @@ import { z } from "zod";
 import * as fs from "fs";
 import * as path from "path";
 
+const SAFE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+function validateIdentifier(value: unknown, label: string): string {
+  if (
+    typeof value !== "string" ||
+    !SAFE_NAME_RE.test(value) ||
+    value.includes("..") ||
+    WINDOWS_RESERVED_RE.test(value)
+  ) {
+    throw new Error(
+      `Invalid ${label}: must match ${SAFE_NAME_RE} and must not contain path separators, '..', or reserved device names`
+    );
+  }
+  return value;
+}
+
+function isWithinDir(baseDir: string, targetPath: string): boolean {
+  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function resolveSafeWritePath(baseDir: string, filename: string, rootDir: string): string {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, filename);
+  if (!isWithinDir(resolvedBase, resolvedTarget)) {
+    throw new Error(`Path escapes allowed directory: ${filename}`);
+  }
+  const realRoot = fs.realpathSync(rootDir);
+  const realBase = fs.realpathSync(resolvedBase);
+  if (realBase !== realRoot && !isWithinDir(realRoot, realBase)) {
+    throw new Error(`Target directory escapes workspace root: ${baseDir}`);
+  }
+  const realParent = fs.realpathSync(path.dirname(resolvedTarget));
+  if (realParent !== realBase && !isWithinDir(realBase, realParent)) {
+    throw new Error(`Parent directory escapes allowed directory: ${filename}`);
+  }
+  try {
+    if (fs.lstatSync(resolvedTarget).isSymbolicLink()) {
+      throw new Error(`Refusing to write through symbolic link: ${filename}`);
+    }
+  } catch (err: any) {
+    if (err.code !== "ENOENT") throw err;
+  }
+  return resolvedTarget;
+}
+
+function resolveSafeReadPath(baseDir: string, filename: string, rootDir: string): string {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, filename);
+  if (!isWithinDir(resolvedBase, resolvedTarget)) {
+    throw new Error(`Path escapes allowed directory: ${filename}`);
+  }
+  const realRoot = fs.realpathSync(rootDir);
+  const realBase = fs.realpathSync(resolvedBase);
+  if (realBase !== realRoot && !isWithinDir(realRoot, realBase)) {
+    throw new Error(`Source directory escapes workspace root: ${baseDir}`);
+  }
+  const realTarget = fs.realpathSync(resolvedTarget);
+  if (!isWithinDir(realBase, realTarget)) {
+    throw new Error(`Path escapes allowed directory: ${filename}`);
+  }
+  return realTarget;
+}
+
 class MT4MCPServer {
   private server: Server;
   private mt4Host: string;
@@ -666,9 +731,15 @@ class MT4MCPServer {
 
   private async syncEA(args: { ea_name: string; ea_content: string }) {
     try {
+      const eaName = validateIdentifier(args.ea_name, "ea_name");
+      if (typeof args.ea_content !== "string") {
+        throw new Error("Invalid ea_content: must be a string");
+      }
+
       // Ensure directories exist
-      const activeDir = path.join(process.cwd(), "ea-strategies", "active");
-      const logsDir = path.join(process.cwd(), "ea-strategies", "logs");
+      const workspaceRoot = process.cwd();
+      const activeDir = path.join(workspaceRoot, "ea-strategies", "active");
+      const logsDir = path.join(workspaceRoot, "ea-strategies", "logs");
       
       if (!fs.existsSync(activeDir)) {
         fs.mkdirSync(activeDir, { recursive: true });
@@ -678,18 +749,18 @@ class MT4MCPServer {
       }
       
       // Save EA locally first
-      const eaPath = path.join(activeDir, `${args.ea_name}.mq4`);
+      const eaPath = resolveSafeWritePath(activeDir, `${eaName}.mq4`, workspaceRoot);
       fs.writeFileSync(eaPath, args.ea_content, 'utf8');
       
       // Create sync log
-      const syncLogPath = path.join(logsDir, `${args.ea_name}_sync.log`);
-      const logEntry = `EA Sync Attempt for ${args.ea_name}.mq4\nDate: ${new Date().toISOString()}\nStatus: READY\n\nFile saved to: ${eaPath}\nFile size: ${args.ea_content.length} bytes\n\n`;
+      const syncLogPath = resolveSafeWritePath(logsDir, `${eaName}_sync.log`, workspaceRoot);
+      const logEntry = `EA Sync Attempt for ${eaName}.mq4\nDate: ${new Date().toISOString()}\nStatus: READY\n\nFile saved to: ${eaPath}\nFile size: ${args.ea_content.length} bytes\n\n`;
       fs.writeFileSync(syncLogPath, logEntry, 'utf8');
       
       try {
         // Try to send EA to MT4 via API
         const syncData = {
-          ea_name: args.ea_name,
+          ea_name: eaName,
           ea_content: args.ea_content
         };
         
@@ -709,7 +780,7 @@ class MT4MCPServer {
         };
       } catch (apiError) {
         // API failed, provide manual instructions
-        const manualLog = logEntry + `HTTP Bridge Missing Endpoints:\n- POST /api/ea/upload (for EA file upload)\n- POST /api/ea/compile (for remote compilation)\n\nMANUAL DEPLOYMENT INSTRUCTIONS:\n1. Copy ${args.ea_name}.mq4 to MT4/MQL4/Experts/ folder\n2. Open MetaEditor (F4 in MT4)\n3. Compile the EA (F7)\n4. Check for compilation errors\n5. Attach to chart for testing\n\nAlternatively:\n- Use develop.sh script for local management\n- Wait for HTTP bridge endpoint implementation\n`;
+        const manualLog = logEntry + `HTTP Bridge Missing Endpoints:\n- POST /api/ea/upload (for EA file upload)\n- POST /api/ea/compile (for remote compilation)\n\nMANUAL DEPLOYMENT INSTRUCTIONS:\n1. Copy ${eaName}.mq4 to MT4/MQL4/Experts/ folder\n2. Open MetaEditor (F4 in MT4)\n3. Compile the EA (F7)\n4. Check for compilation errors\n5. Attach to chart for testing\n\nAlternatively:\n- Use develop.sh script for local management\n- Wait for HTTP bridge endpoint implementation\n`;
         fs.writeFileSync(syncLogPath, manualLog, 'utf8');
         
         return {
@@ -735,9 +806,13 @@ class MT4MCPServer {
 
   private async compileEA(args: { ea_name: string }) {
     try {
+      const eaName = validateIdentifier(args.ea_name, "ea_name");
+
       // Ensure directories exist
-      const logsDir = path.join(process.cwd(), "ea-strategies", "logs");
-      const compiledDir = path.join(process.cwd(), "ea-strategies", "compiled");
+      const workspaceRoot = process.cwd();
+      const activeDir = path.join(workspaceRoot, "ea-strategies", "active");
+      const logsDir = path.join(workspaceRoot, "ea-strategies", "logs");
+      const compiledDir = path.join(workspaceRoot, "ea-strategies", "compiled");
       
       if (!fs.existsSync(logsDir)) {
         fs.mkdirSync(logsDir, { recursive: true });
@@ -747,31 +822,32 @@ class MT4MCPServer {
       }
       
       // Check if EA exists locally
-      const activePath = path.join(process.cwd(), "ea-strategies", "active", `${args.ea_name}.mq4`);
-      if (!fs.existsSync(activePath)) {
+      const expectedActivePath = path.join(activeDir, `${eaName}.mq4`);
+      if (!fs.existsSync(expectedActivePath)) {
         return {
           content: [
             {
               type: "text",
-              text: `❌ EA ${args.ea_name}.mq4 not found in ea-strategies/active/\n\nPlease sync the EA first using sync_ea tool.`,
+              text: `❌ EA ${eaName}.mq4 not found in ea-strategies/active/\n\nPlease sync the EA first using sync_ea tool.`,
             },
           ],
         };
       }
+      const activePath = resolveSafeReadPath(activeDir, `${eaName}.mq4`, workspaceRoot);
+      const logPath = resolveSafeWritePath(logsDir, `${eaName}_compilation.log`, workspaceRoot);
       
       try {
         // Try to compile via API
-        const compileData = { ea_name: args.ea_name };
+        const compileData = { ea_name: eaName };
         const result = await this.makeApiCall("/api/ea/compile", compileData);
         
         // Save compilation log locally
-        const logPath = path.join(logsDir, `${args.ea_name}_compilation.log`);
-        const logContent = `Remote Compilation at ${new Date().toISOString()}\nEA: ${args.ea_name}.mq4\nStatus: SUCCESS\n\nResult:\n${JSON.stringify(result, null, 2)}`;
+        const logContent = `Remote Compilation at ${new Date().toISOString()}\nEA: ${eaName}.mq4\nStatus: SUCCESS\n\nResult:\n${JSON.stringify(result, null, 2)}`;
         fs.writeFileSync(logPath, logContent, 'utf8');
         
         // If compilation successful, mark as compiled
         if (result.success) {
-          const compiledPath = path.join(compiledDir, `${args.ea_name}.mq4`);
+          const compiledPath = resolveSafeWritePath(compiledDir, `${eaName}.mq4`, workspaceRoot);
           fs.copyFileSync(activePath, compiledPath);
         }
         
@@ -785,10 +861,9 @@ class MT4MCPServer {
         };
       } catch (apiError) {
         // API failed, provide manual instructions and local compilation status
-        const logPath = path.join(logsDir, `${args.ea_name}_compilation.log`);
         const fileStats = fs.statSync(activePath);
         
-        const manualLog = `Local Compilation Status for ${args.ea_name}.mq4\nDate: ${new Date().toISOString()}\nStatus: READY FOR MANUAL COMPILATION\n\nFile Details:\n- Path: ${activePath}\n- Size: ${fileStats.size} bytes\n- Modified: ${fileStats.mtime.toISOString()}\n\nMANUAL COMPILATION INSTRUCTIONS:\n1. Copy ${args.ea_name}.mq4 to MT4/MQL4/Experts/ folder\n2. Open MetaEditor (F4 in MT4)\n3. Open the EA file\n4. Compile with F7 or Compile button\n5. Check Errors/Warnings tab for issues\n6. If successful, .ex4 file will be created\n\nAPI Error: ${apiError}\n\nNOTE: HTTP bridge missing /api/ea/compile endpoint`;
+        const manualLog = `Local Compilation Status for ${eaName}.mq4\nDate: ${new Date().toISOString()}\nStatus: READY FOR MANUAL COMPILATION\n\nFile Details:\n- Path: ${activePath}\n- Size: ${fileStats.size} bytes\n- Modified: ${fileStats.mtime.toISOString()}\n\nMANUAL COMPILATION INSTRUCTIONS:\n1. Copy ${eaName}.mq4 to MT4/MQL4/Experts/ folder\n2. Open MetaEditor (F4 in MT4)\n3. Open the EA file\n4. Compile with F7 or Compile button\n5. Check Errors/Warnings tab for issues\n6. If successful, .ex4 file will be created\n\nAPI Error: ${apiError}\n\nNOTE: HTTP bridge missing /api/ea/compile endpoint`;
         fs.writeFileSync(logPath, manualLog, 'utf8');
         
         return {
@@ -814,11 +889,16 @@ class MT4MCPServer {
 
   private async listLocalEAs(args: { folder?: string }) {
     try {
-      const folder = args.folder || "active";
+      const folder = args.folder === undefined ? "active" : validateIdentifier(args.folder, "folder");
+      const eaStrategiesDir = path.join(process.cwd(), "ea-strategies");
+      const requestedDir = path.resolve(eaStrategiesDir, folder);
+      if (!isWithinDir(eaStrategiesDir, requestedDir)) {
+        throw new Error(`Invalid folder: ${folder}`);
+      }
       
       // Check multiple possible locations
       const possibleDirs = [
-        path.join(process.cwd(), "ea-strategies", folder),
+        requestedDir,
         path.join(process.cwd(), "strategies"),
         path.join(process.cwd(), "mcp"),
         path.join(process.cwd(), "MT4_Files")
@@ -878,8 +958,18 @@ class MT4MCPServer {
 
   private async syncEAFromFile(args: { file_path: string; ea_name?: string }) {
     try {
+      if (typeof args.file_path !== "string" || !args.file_path || args.file_path.includes("\0")) {
+        throw new Error("Invalid file_path");
+      }
+
+      const workspaceRoot = process.cwd();
+      const candidatePath = path.resolve(workspaceRoot, args.file_path);
+      if (path.extname(candidatePath).toLowerCase() !== ".mq4") {
+        throw new Error("Only .mq4 files can be synced");
+      }
+
       // Check if file exists
-      if (!fs.existsSync(args.file_path)) {
+      if (!fs.existsSync(candidatePath)) {
         return {
           content: [
             {
@@ -889,13 +979,28 @@ class MT4MCPServer {
           ],
         };
       }
+
+      // Restrict reads to allowed EA workspace directories (resolving symlinks)
+      const allowedRoots = ["ea-strategies", "strategies", "mcp", "MT4_Files"]
+        .map((dir) => path.resolve(workspaceRoot, dir))
+        .filter((dir) => fs.existsSync(dir))
+        .map((dir) => fs.realpathSync(dir));
+      const realCandidate = fs.realpathSync(candidatePath);
+      if (!allowedRoots.some((root) => isWithinDir(root, realCandidate))) {
+        throw new Error(
+          "Access denied: file_path must be inside ea-strategies, strategies, mcp, or MT4_Files"
+        );
+      }
+      if (!fs.statSync(realCandidate).isFile()) {
+        throw new Error("Invalid file_path: not a regular file");
+      }
       
       // Read the EA content
-      const eaContent = fs.readFileSync(args.file_path, 'utf8');
+      const eaContent = fs.readFileSync(realCandidate, 'utf8');
       
       // Extract EA name from file path if not provided
-      const fileName = path.basename(args.file_path, '.mq4');
-      const eaName = args.ea_name || fileName;
+      const fileName = path.basename(realCandidate, path.extname(realCandidate));
+      const eaName = validateIdentifier(args.ea_name || fileName, "ea_name");
       
       // Call the existing syncEA function
       return await this.syncEA({ ea_name: eaName, ea_content: eaContent });

@@ -62,8 +62,59 @@ const METAEDITOR_PATHS = MT4_INSTALL_PATH; //[process.env.MT4_INSTALL_PATH].filt
 app.use(cors());
 app.use(express.json());
 
+const SAFE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_SYMBOL_RE = /^[A-Za-z0-9._-]{1,32}$/;
+const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+function isValidIdentifier(value, pattern = SAFE_NAME_RE) {
+  return (
+    typeof value === "string" &&
+    pattern.test(value) &&
+    !value.includes("..") &&
+    !WINDOWS_RESERVED_RE.test(value)
+  );
+}
+
+function isWithinDir(baseDir, targetPath) {
+  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+async function resolveSafeFilePath(baseDir, filename) {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, filename);
+  if (!isWithinDir(resolvedBase, resolvedTarget)) {
+    const err = new Error(`Path escapes allowed directory: ${filename}`);
+    err.status = 400;
+    throw err;
+  }
+  const realBase = await fs.realpath(resolvedBase);
+  const realParent = await fs.realpath(path.dirname(resolvedTarget));
+  if (realParent !== realBase && !isWithinDir(realBase, realParent)) {
+    const err = new Error(`Parent directory escapes allowed directory: ${filename}`);
+    err.status = 400;
+    throw err;
+  }
+  try {
+    const stat = await fs.lstat(resolvedTarget);
+    if (stat.isSymbolicLink()) {
+      const err = new Error(`Refusing to access symbolic link: ${filename}`);
+      err.status = 400;
+      throw err;
+    }
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+  return resolvedTarget;
+}
+
 // Helper function to read MT4 files
 async function readMT4File(filename) {
+  if (!isValidIdentifier(filename)) {
+    const err = new Error(`Invalid MT4 filename: ${filename}`);
+    err.status = 400;
+    throw err;
+  }
   try {
     // Try multiple possible MT4 terminal folders
     const terminalFolders = await fs.readdir(MT4_DATA_PATH);
@@ -71,13 +122,14 @@ async function readMT4File(filename) {
     for (const folder of terminalFolders) {
       if (folder.length === 32) {
         // Terminal folder names are 32-character hashes
-        const filePath = path.join(
-          MT4_DATA_PATH,
-          folder,
-          "MQL4",
-          "Files",
-          filename
-        );
+        const filesDir = path.join(MT4_DATA_PATH, folder, "MQL4", "Files");
+        let filePath;
+        try {
+          filePath = await resolveSafeFilePath(filesDir, filename);
+        } catch (err) {
+          if (err.status === 400) throw err;
+          continue;
+        }
         try {
           const content = await fs.readFile(filePath, "utf-8");
           return content.trim();
@@ -89,12 +141,18 @@ async function readMT4File(filename) {
     }
     throw new Error(`File ${filename} not found in any terminal folder`);
   } catch (error) {
+    if (error.status === 400) throw error;
     throw new Error(`Failed to read MT4 file ${filename}: ${error.message}`);
   }
 }
 
 // Helper function to write MT4 files
 async function writeMT4File(filename, content) {
+  if (!isValidIdentifier(filename)) {
+    const err = new Error(`Invalid MT4 filename: ${filename}`);
+    err.status = 400;
+    throw err;
+  }
   try {
     const terminalFolders = await fs.readdir(MT4_DATA_PATH);
     let written = false;
@@ -104,7 +162,11 @@ async function writeMT4File(filename, content) {
         const filesDir = path.join(MT4_DATA_PATH, folder, "MQL4", "Files");
         try {
           await fs.mkdir(filesDir, { recursive: true });
-          const filePath = path.join(filesDir, filename);
+        } catch (err) {
+          continue;
+        }
+        const filePath = await resolveSafeFilePath(filesDir, filename);
+        try {
           await fs.writeFile(filePath, content, "utf-8");
           written = true;
           break; // Write to first available terminal folder
@@ -118,6 +180,7 @@ async function writeMT4File(filename, content) {
       throw new Error("No writable terminal folder found");
     }
   } catch (error) {
+    if (error.status === 400) throw error;
     throw new Error(`Failed to write MT4 file ${filename}: ${error.message}`);
   }
 }
@@ -282,6 +345,9 @@ app.get("/api/account", async (req, res) => {
 app.get("/api/market/:symbol", async (req, res) => {
   try {
     const { symbol } = req.params;
+    if (!isValidIdentifier(symbol, SAFE_SYMBOL_RE)) {
+      return res.status(400).json({ error: "Invalid symbol" });
+    }
     const marketData = await readMT4File(`market_data_${symbol}.txt`);
     const lines = marketData.split("\\n");
     const data = {};
@@ -384,7 +450,13 @@ app.post("/api/close", async (req, res) => {
 // Get trading history
 app.get("/api/history", async (req, res) => {
   try {
-    const days = req.query.days || 7;
+    if (req.query.days !== undefined && typeof req.query.days !== "string") {
+      return res.status(400).json({ error: "Invalid days parameter" });
+    }
+    const days = req.query.days ?? "7";
+    if (!/^\d+$/.test(days) || parseInt(days, 10) < 1) {
+      return res.status(400).json({ error: "Invalid days parameter" });
+    }
     const historyData = await readMT4File(`history_${days}d.txt`);
     const lines = historyData.split("\\n");
     const history = [];
@@ -487,16 +559,22 @@ app.post("/api/ea/upload", async (req, res) => {
   try {
     const { ea_name, ea_content } = req.body;
 
-    if (!ea_name || !ea_content) {
+    if (typeof ea_name !== "string" || typeof ea_content !== "string" || !ea_name || !ea_content) {
       return res.status(400).json({
         success: false,
-        error: "Missing ea_name or ea_content",
+        error: "Missing or invalid ea_name or ea_content",
+      });
+    }
+    if (!isValidIdentifier(ea_name)) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid ea_name: path separators, '..', and reserved device names are not allowed",
       });
     }
 
     // Find MT4 Experts directory
     const expertsDir = await findMT4ExpertsDirectory();
-    const eaFilePath = path.join(expertsDir, `${ea_name}.mq4`);
+    const eaFilePath = await resolveSafeFilePath(expertsDir, `${ea_name}.mq4`);
 
     // Write EA file to MT4 Experts directory
     await fs.writeFile(eaFilePath, ea_content, "utf-8");
@@ -515,7 +593,7 @@ app.post("/api/ea/upload", async (req, res) => {
     });
   } catch (error) {
     console.error("EA Upload Error:", error);
-    res.status(500).json({
+    res.status(error.status || 500).json({
       success: false,
       error: error.message,
       mt4_path: MT4_DATA_PATH,
@@ -528,16 +606,22 @@ app.post("/api/ea/compile", async (req, res) => {
   try {
     const { ea_name } = req.body;
 
-    if (!ea_name) {
+    if (typeof ea_name !== "string" || !ea_name) {
       return res.status(400).json({
         success: false,
-        error: "Missing ea_name",
+        error: "Missing or invalid ea_name",
+      });
+    }
+    if (!isValidIdentifier(ea_name)) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid ea_name: path separators, '..', and reserved device names are not allowed",
       });
     }
 
     // Find MT4 Experts directory and EA file
     const expertsDir = await findMT4ExpertsDirectory();
-    const eaFilePath = path.join(expertsDir, `${ea_name}.mq4`);
+    const eaFilePath = await resolveSafeFilePath(expertsDir, `${ea_name}.mq4`);
 
     // Check if EA file exists
     try {
@@ -572,7 +656,7 @@ app.post("/api/ea/compile", async (req, res) => {
     });
   } catch (error) {
     console.error("EA Compilation Error:", error);
-    res.status(500).json({
+    res.status(error.status || 500).json({
       success: false,
       error: error.message,
       ea_name: req.body.ea_name,
