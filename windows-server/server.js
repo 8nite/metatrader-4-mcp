@@ -9,6 +9,32 @@ import { promisify } from "util";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// ponytail: minimal .env loader (no multiline or ${VAR} expansion); switch to dotenv or Node --env-file when needed.
+try {
+  const envContent = (
+    await fs.readFile(path.join(__dirname, ".env"), "utf-8")
+  ).replace(/^\uFEFF/, "");
+  for (const rawLine of envContent.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq === -1) continue;
+    const key = line.slice(0, eq).trim();
+    if (!key || key in process.env) continue;
+    let value = line.slice(eq + 1).trim();
+    if (
+      value.length >= 2 &&
+      ((value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'")))
+    ) {
+      value = value.slice(1, -1);
+    }
+    process.env[key] = value;
+  }
+} catch (err) {
+  if (err.code !== "ENOENT") throw err;
+}
+
 const app = express();
 const PORT = process.env.PORT || 8080;
 

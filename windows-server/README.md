@@ -33,15 +33,16 @@ npm install
 ```
 
 ### 3. Configure Environment (Optional)
-```cmd
-# Set custom MT4 data path
-set MT4_DATA_PATH=C:\Users\YourUser\AppData\Roaming\MetaQuotes\Terminal
+Copy `.env.example` to `.env` in `windows-server/` and uncomment any custom paths (`.env` is gitignored; existing environment variables take precedence):
+```env
+# Set custom MT4 data path (auto-detected from APPDATA when omitted)
+MT4_DATA_PATH=C:\Users\YourUser\AppData\Roaming\MetaQuotes\Terminal
 
 # Set custom MetaEditor path
-set MT4_INSTALL_PATH=C:\Program Files (x86)\MetaTrader 4\metaeditor64.exe
+MT4_INSTALL_PATH=C:\Program Files (x86)\MetaTrader 4\metaeditor.exe
 
 # Set custom port
-set PORT=8080
+PORT=8080
 ```
 
 ### 4. Start the Server
