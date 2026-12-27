@@ -14,7 +14,8 @@ const PORT = process.env.PORT || 8080;
 
 // MT4 data directory - configure this path for your MT4 installation
 const MT4_DATA_PATH =
-  "C:\\Users\\herbe\\AppData\\Roaming\\MetaQuotes\\Terminal"; //process.env.MT4_DATA_PATH || path.join(process.env.APPDATA, 'MetaQuotes', 'Terminal');
+  process.env.MT4_DATA_PATH ||
+  "C:\\Users\\herbe\\AppData\\Roaming\\MetaQuotes\\Terminal";
 
 // MT4 installation path for MetaEditor
 const MT4_INSTALL_PATH =
@@ -27,29 +28,42 @@ const METAEDITOR_PATHS = MT4_INSTALL_PATH; //[process.env.MT4_INSTALL_PATH].filt
 app.use(cors());
 app.use(express.json());
 
+// Return candidate MT4 data directories.
+// Windows uses 32-character hash folders under AppData/Roaming/MetaQuotes/Terminal.
+// macOS (official Wine install) often keeps MQL4 directly in the install/data folder.
+async function getTerminalDirs() {
+  const dirs = [];
+  try {
+    await fs.access(path.join(MT4_DATA_PATH, "MQL4"));
+    dirs.push(MT4_DATA_PATH);
+  } catch (err) {
+    // no direct MQL4 folder, keep looking for hash folders
+  }
+  try {
+    const entries = await fs.readdir(MT4_DATA_PATH);
+    for (const folder of entries) {
+      if (folder.length === 32) {
+        dirs.push(path.join(MT4_DATA_PATH, folder));
+      }
+    }
+  } catch (err) {
+    // readdir failure is handled by callers
+  }
+  return dirs;
+}
+
 // Helper function to read MT4 files
 async function readMT4File(filename) {
   try {
-    // Try multiple possible MT4 terminal folders
-    const terminalFolders = await fs.readdir(MT4_DATA_PATH);
+    const terminalDirs = await getTerminalDirs();
 
-    for (const folder of terminalFolders) {
-      if (folder.length === 32) {
-        // Terminal folder names are 32-character hashes
-        const filePath = path.join(
-          MT4_DATA_PATH,
-          folder,
-          "MQL4",
-          "Files",
-          filename
-        );
-        try {
-          const content = await fs.readFile(filePath, "utf-8");
-          return content.trim();
-        } catch (err) {
-          // File doesn't exist in this terminal folder, try next
-          continue;
-        }
+    for (const dir of terminalDirs) {
+      const filePath = path.join(dir, "MQL4", "Files", filename);
+      try {
+        const content = await fs.readFile(filePath, "utf-8");
+        return content.trim();
+      } catch (err) {
+        continue;
       }
     }
     throw new Error(`File ${filename} not found in any terminal folder`);
@@ -61,21 +75,19 @@ async function readMT4File(filename) {
 // Helper function to write MT4 files
 async function writeMT4File(filename, content) {
   try {
-    const terminalFolders = await fs.readdir(MT4_DATA_PATH);
+    const terminalDirs = await getTerminalDirs();
     let written = false;
 
-    for (const folder of terminalFolders) {
-      if (folder.length === 32) {
-        const filesDir = path.join(MT4_DATA_PATH, folder, "MQL4", "Files");
-        try {
-          await fs.mkdir(filesDir, { recursive: true });
-          const filePath = path.join(filesDir, filename);
-          await fs.writeFile(filePath, content, "utf-8");
-          written = true;
-          break; // Write to first available terminal folder
-        } catch (err) {
-          continue;
-        }
+    for (const dir of terminalDirs) {
+      const filesDir = path.join(dir, "MQL4", "Files");
+      try {
+        await fs.mkdir(filesDir, { recursive: true });
+        const filePath = path.join(filesDir, filename);
+        await fs.writeFile(filePath, content, "utf-8");
+        written = true;
+        break; // Write to first available terminal folder
+      } catch (err) {
+        continue;
       }
     }
 
@@ -90,18 +102,15 @@ async function writeMT4File(filename, content) {
 // Helper function to find MT4 Experts directory
 async function findMT4ExpertsDirectory() {
   try {
-    const terminalFolders = await fs.readdir(MT4_DATA_PATH);
+    const terminalDirs = await getTerminalDirs();
 
-    for (const folder of terminalFolders) {
-      if (folder.length === 32) {
-        // Terminal folder names are 32-character hashes
-        const expertsPath = path.join(MT4_DATA_PATH, folder, "MQL4", "Experts");
-        try {
-          await fs.access(expertsPath);
-          return expertsPath;
-        } catch (err) {
-          continue;
-        }
+    for (const dir of terminalDirs) {
+      const expertsPath = path.join(dir, "MQL4", "Experts");
+      try {
+        await fs.access(expertsPath);
+        return expertsPath;
+      } catch (err) {
+        continue;
       }
     }
 
